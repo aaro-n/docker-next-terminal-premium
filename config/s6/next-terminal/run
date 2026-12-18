@@ -1,2 +1,9 @@
 #!/bin/sh
-cd /usr/local/next-terminal/ && exec /usr/local/next-terminal/next-terminal -c /etc/next-terminal/config.yaml
+cd /usr/local/next-terminal/ || exit 1
+
+# 兼容 v3.11+（app-server）与旧版（next-terminal）
+if [ -x /usr/local/next-terminal/app-server ]; then
+    exec /usr/local/next-terminal/app-server -c /etc/next-terminal/config.yaml
+fi
+
+exec /usr/local/next-terminal/next-terminal -c /etc/next-terminal/config.yaml

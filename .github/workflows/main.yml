@@ -9,15 +9,216 @@ on:
   workflow_dispatch:
     inputs:
       force_build:
-        description: "强制构建（忽略版本检查）"
+        description: "强制重建 latest 版本（忽略已同步检查）"
         required: false
         default: false
         type: boolean
 
+permissions:
+  contents: write
+
+concurrency:
+  group: docker-build-premium
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: dushixiang/next-terminal
+  TARGET_REPO: aaronlee/next-terminal-premium
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_builds: ${{ steps.plan.outputs.has_builds }}
+      latest_version: ${{ steps.plan.outputs.latest_version }}
+      config_ok: ${{ steps.compare.outputs.config_ok }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 生成构建计划
+        id: plan
+        env:
+          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_build == 'true' }}
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          UPSTREAM_REPO = os.environ["UPSTREAM_REPO"]
+          TARGET_REPO = os.environ["TARGET_REPO"]
+          FORCE_BUILD = os.environ.get("FORCE_BUILD", "").strip().lower() == "true"
+
+          def fetch_json(url, missing_ok=False):
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "github-actions-next-terminal-premium"},
+              )
+              last_error = None
+              for _ in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      if missing_ok and exc.code == 404:
+                          return None
+                      last_error = exc
+                      time.sleep(3)
+                  except Exception as exc:
+                      last_error = exc
+                      time.sleep(3)
+              raise last_error
+
+          def fetch_all_tags(repo):
+              tags = []
+              page = 1
+              while True:
+                  url = (
+                      f"https://hub.docker.com/v2/repositories/{repo}/tags"
+                      f"?page_size=100&page={page}&ordering=last_updated"
+                  )
+                  data = fetch_json(url)
+                  results = data.get("results") or []
+                  tags.extend(results)
+                  total = data.get("count") or len(tags)
+                  if not results or len(tags) >= total:
+                      break
+                  page += 1
+              return tags
+
+          def fetch_tag(repo, name):
+              url = (
+                  f"https://hub.docker.com/v2/repositories/{repo}/tags/"
+                  f"{urllib.parse.quote(name, safe='')}"
+              )
+              return fetch_json(url, missing_ok=True)
+
+          def get_platforms(tag):
+              result = set()
+              for image in tag.get("images") or []:
+                  if image.get("os") != "linux":
+                      continue
+                  arch = image.get("architecture")
+                  if not arch or arch == "unknown":
+                      continue
+                  variant = image.get("variant")
+                  if arch == "arm" and variant:
+                      result.add(f"linux/{arch}/{variant}")
+                  else:
+                      result.add(f"linux/{arch}")
+              return sorted(result)
+
+          def has_all_platforms(existing_tag, required_platforms):
+              if not existing_tag:
+                  return False
+              have = set(get_platforms(existing_tag))
+              return set(required_platforms).issubset(have)
+
+          # 只解析上游 latest 标签，并找出与 latest 相同 digest 的其他标签
+          upstream_tags = fetch_all_tags(UPSTREAM_REPO)
+          latest_tag = next(
+              (tag for tag in upstream_tags if tag.get("name") == "latest"),
+              None,
+          )
+
+          matrix = []
+          primary_latest = None
+
+          if latest_tag is None:
+              print("警告: 未找到上游 latest 标签", file=sys.stderr)
+          else:
+              latest_digest = latest_tag.get("digest")
+              latest_platforms = get_platforms(latest_tag)
+              if not latest_platforms:
+                  print("警告: 无法获取上游 latest 的架构信息", file=sys.stderr)
+              else:
+                  same_digest_tags = [
+                      tag for tag in upstream_tags
+                      if tag.get("digest") == latest_digest
+                      and not re.match(r"^(test|cache)", tag.get("name", ""))
+                  ]
+                  tag_names = sorted({tag["name"] for tag in same_digest_tags} | {"latest"})
+                  version_candidates = [name for name in tag_names if re.match(r"^v\d", name)]
+                  primary_latest = sorted(version_candidates)[0] if version_candidates else "latest"
+                  alias_tags = [name for name in tag_names if name != primary_latest]
+
+                  need_build = FORCE_BUILD
+                  existing_version = fetch_tag(TARGET_REPO, primary_latest)
+                  if existing_version is None:
+                      need_build = True
+                  else:
+                      existing_digest = existing_version.get("digest")
+                      for tag_name in tag_names:
+                          existing_tag = fetch_tag(TARGET_REPO, tag_name)
+                          if not existing_tag or existing_tag.get("digest") != existing_digest:
+                              need_build = True
+                      if not has_all_platforms(existing_version, latest_platforms):
+                          need_build = True
+
+                  if need_build:
+                      matrix.append({
+                          "upstream_tag": "latest",
+                          "version": primary_latest,
+                          "alias_tags": " ".join(alias_tags),
+                          "platforms": ",".join(latest_platforms),
+                      })
+
+          if matrix:
+              print("需要构建以下 latest 镜像:")
+              for item in matrix:
+                  aliases = item["alias_tags"] or "-"
+                  print(
+                      f"  - {item['version']} "
+                      f"(别名: {aliases}, 上游标签: {item['upstream_tag']}, 架构: {item['platforms']})"
+                  )
+          else:
+              print("latest 版本已同步，无需构建")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("matrix=" + json.dumps(matrix, separators=(",", ":")) + "\n")
+              fh.write("has_builds=" + ("true" if matrix else "false") + "\n")
+              fh.write("latest_version=" + (primary_latest or "") + "\n")
+          PY
+
+      - name: 校验配置文件（不匹配则阻断构建）
+        id: compare
+        if: steps.plan.outputs.has_builds == 'true'
+        run: |
+          LOCAL_FILE="sql/config.yaml"
+          REMOTE_URL="https://f.next-terminal.com/next-terminal/config.yaml"
+
+          # 下载远程配置
+          if ! curl -sSf "$REMOTE_URL" -o /tmp/remote_config.yaml 2>/dev/null; then
+            echo "⚠️ 警告: 无法获取远程配置文件，为了安全，阻断构建"
+            echo "config_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 严格比较
+          if cmp -s "$LOCAL_FILE" /tmp/remote_config.yaml; then
+            echo "配置文件与官方一致 ✅"
+            echo "config_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "❌ 配置文件与官方不匹配！阻断构建"
+            echo "config_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     runs-on: ubuntu-latest
-
+    needs: prepare
+    if: needs.prepare.outputs.has_builds == 'true' && needs.prepare.outputs.config_ok == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -31,88 +232,50 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: 获取最新版本
-        id: fetch-version
-        run: |
-          # 从上游 Docker Hub 获取最新版本号
-          RESPONSE=$(wget -qO- https://hub.docker.com/v2/repositories/dushixiang/next-terminal/tags 2>/dev/null || echo "")
-          if [ -z "$RESPONSE" ]; then
-            echo "警告: 无法从 Docker Hub 获取版本信息"
-          fi
-
-          LATEST_VERSION=$(echo "$RESPONSE" | jq -r '.results[] | select(.name != "latest" and (.name | test("cache|rc|beta|alpha") | not)) | .name' | head -n1)
-          CURRENT_VERSION=$(cat version 2>/dev/null || echo "0.0.0")
-
-          echo "当前版本: $CURRENT_VERSION"
-          echo "上游版本: ${LATEST_VERSION:-获取失败}"
-
-          # 手动触发时支持强制构建
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.force_build }}" = "true" ]; then
-            echo "检测到手动触发-强制构建"
-            echo "skip_build=false" >> $GITHUB_OUTPUT
-            echo "latest_version=${LATEST_VERSION:-$CURRENT_VERSION}" >> $GITHUB_OUTPUT
-          elif [ -z "$LATEST_VERSION" ]; then
-            echo "无法获取版本信息，跳过构建"
-            echo "skip_build=true" >> $GITHUB_OUTPUT
-          elif [ "$LATEST_VERSION" = "$CURRENT_VERSION" ]; then
-            echo "版本无变化，跳过构建"
-            echo "skip_build=true" >> $GITHUB_OUTPUT
-          else
-            echo "发现新版本: $LATEST_VERSION"
-            echo "skip_build=false" >> $GITHUB_OUTPUT
-            echo "latest_version=$LATEST_VERSION" >> $GITHUB_OUTPUT
-          fi
-
-      - name: 校验配置文件（不匹配则阻断构建）
-        id: compare-config
-        if: steps.fetch-version.outputs.skip_build == 'false'
-        run: |
-          LOCAL_FILE="sql/config.yaml"
-          REMOTE_URL="https://f.next-terminal.com/next-terminal/config.yaml"
-
-          # 下载远程配置
-          if ! curl -sSf "$REMOTE_URL" -o /tmp/remote_config.yaml 2>/dev/null; then
-            echo "⚠️ 警告: 无法获取远程配置文件，为了安全，阻断构建"
-            echo "config_ok=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 严格比较
-          if cmp -s "$LOCAL_FILE" /tmp/remote_config.yaml; then
-            echo "配置文件与官方一致 ✅"
-            echo "config_ok=true" >> $GITHUB_OUTPUT
-          else
-            echo "❌ 配置文件与官方不匹配！阻断构建"
-            echo "config_ok=false" >> $GITHUB_OUTPUT
-          fi
-
       - name: 构建并推送 Docker 镜像 (Premium)
-        if: steps.fetch-version.outputs.skip_build == 'false' && steps.compare-config.outputs.config_ok == 'true'
+        env:
+          UPSTREAM_TAG: ${{ matrix.upstream_tag }}
+          IMAGE_VERSION: ${{ matrix.version }}
+          ALIAS_TAGS: ${{ matrix.alias_tags }}
+          PLATFORMS: ${{ matrix.platforms }}
         run: |
-          LATEST_VERSION=${{ steps.fetch-version.outputs.latest_version }}
           TIMESTAMP=$(date +%Y%m%d%H%M%S)
-          REPO="aaronlee/next-terminal-premium"
+          TAG_ARGS=()
 
-          echo "构建多架构镜像: linux/amd64, linux/arm64"
-          echo "标签: latest, ${LATEST_VERSION}, ${LATEST_VERSION}-${TIMESTAMP}"
+          for tag in $ALIAS_TAGS; do
+            TAG_ARGS+=(-t "${TARGET_REPO}:${tag}")
+          done
+          TAG_ARGS+=(-t "${TARGET_REPO}:${IMAGE_VERSION}")
+          TAG_ARGS+=(-t "${TARGET_REPO}:${IMAGE_VERSION}-${TIMESTAMP}")
 
-          docker buildx build --platform linux/amd64,linux/arm64 \
-            -t ${REPO}:latest \
-            -t ${REPO}:${LATEST_VERSION} \
-            -t ${REPO}:${LATEST_VERSION}-${TIMESTAMP} \
+          echo "上游基础标签: ${UPSTREAM_TAG}"
+          echo "构建架构: ${PLATFORMS}"
+          echo "目标标签: ${ALIAS_TAGS} ${IMAGE_VERSION} ${IMAGE_VERSION}-${TIMESTAMP}"
+
+          docker buildx build \
+            --platform "${PLATFORMS}" \
+            --build-arg "NEXT_TERMINAL_TAG=${UPSTREAM_TAG}" \
+            --build-arg "IMAGE_VERSION=${IMAGE_VERSION}" \
+            "${TAG_ARGS[@]}" \
             --push .
 
+  update-repo:
+    runs-on: ubuntu-latest
+    needs: [prepare, build]
+    if: needs.prepare.outputs.has_builds == 'true' && needs.prepare.outputs.config_ok == 'true' && needs.build.result == 'success'
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
       - name: 更新仓库文件 (Version & Time)
-        if: steps.fetch-version.outputs.skip_build == 'false' && steps.compare-config.outputs.config_ok == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST_VERSION: ${{ needs.prepare.outputs.latest_version }}
         run: |
           git config user.email "actions@github.com"
           git config user.name "GitHub Actions"
 
-          LATEST_VERSION=${{ steps.fetch-version.outputs.latest_version }}
-
-          # 更新版本号文件
+          # 更新版本号文件（记录上游 latest 对应的具体版本）
           echo "$LATEST_VERSION" > version
           git add version
 
